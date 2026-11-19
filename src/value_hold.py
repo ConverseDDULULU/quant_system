@@ -60,6 +60,12 @@ MAX_BUYS_PER_DAY = 1
 BUY_LIMIT_PREMIUM = 1.002
 ALERT_LEVELS = (-10.0, -20.0, -30.0)
 
+# 상장 첫날 1주 매수 (사용자 결정 2026-11-19, 2번 세션에서 직접: "오늘만 상장하자마자 바로 1주 매수할 수 있게 해놔",
+# 최대 가격 "$100까지"). 그날(뉴욕 날짜)만, 거래가 시작돼 키움 현재가가 나오면 1주. 산 뒤에는 가치 보유와 같이 자동 매도 없음
+IPO_ORDERS = ({"ticker": "ANT", "day": "2026-11-19", "qty": 1, "max_price": 100.0},)
+IPO_LIMIT_PREMIUM = 1.01  # 첫날은 호가가 빨리 움직여 현재가보다 1% 위 지정가 (최대 가격은 넘지 않음)
+IPO_MAX_REJECTS = 10  # 키움이 이만큼 거부하면 그날은 그만
+
 _screen_lock = threading.Lock()
 _screen_thread = None
 

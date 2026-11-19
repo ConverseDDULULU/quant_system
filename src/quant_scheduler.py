@@ -616,6 +616,12 @@ def run_trading_cycle(client: KiwoomClient, dry_run: bool = False):
             f"(SOXL·SOXS에 들어간 돈 ${soxl_committed:.2f})"
         )
 
+    ipo_bought = _try_ipo_buys(client, held_tickers, regular_cash, dry_run)
+    for ticker, cost in ipo_bought:
+        held_tickers.append(ticker)
+        regular_held.append(ticker)
+        regular_cash -= cost
+
     if value_hold.is_enabled():
         # 급등주 단타·하락장 인버스·QQQ 장세 필터 대신 우량·가치 보유 매수만 (사용자 결정 2026-11-19)
         _try_value_entry(client, held_tickers, regular_held, regular_equity, regular_cash, MAX_HOLDINGS, dry_run)
@@ -864,6 +870,64 @@ def _try_soxl_entry(client, held_tickers, usd_available, dry_run) -> tuple[str, 
     except Exception as e:
         print(f"⚠️ [SOXL 단타] 진입 처리 오류: {type(e).__name__}: {e} (일반 매수는 계속)")
         return None
+
+
+IPO_REJECTS: dict = {}  # (종목, 날짜) → 키움 거부 횟수
+
+
+def _try_ipo_buys(client, held_tickers, cash, dry_run) -> list[tuple[str, float]]:
+    """value_hold.IPO_ORDERS: 정해진 날 상장 종목 1주. 보유 칸·하루 1종목 제한과 무관, 서킷브레이커·현금은 지킴"""
+    bought = []
+    today = now_ny().date().isoformat()
+    for order in value_hold.IPO_ORDERS:
+        ticker = order["ticker"]
+        key = (ticker, today)
+        if order["day"] != today or ticker in held_tickers or has_ticker_activity_today(ticker):
+            continue
+        if IPO_REJECTS.get(key, 0) >= value_hold.IPO_MAX_REJECTS:
+            continue
+        try:
+            exchange = get_exchange_code(client, ticker)
+            if exchange not in BUY_EXCHANGES:
+                print(f"⏳ [상장 첫날 매수] {ticker}: 키움 거래소 확인 전 ({exchange}), 다음 스캔에 다시")
+                continue
+            data = client.get_us_stock_quote(ticker, exchange) or {}
+            price = abs(float(str(data.get("cur_prc", "0")).replace(",", "").replace("+", "") or 0))
+            volume_raw = data.get("acc_trde_qty", data.get("trde_qty"))
+            volume = abs(float(str(volume_raw).replace(",", "").replace("+", "") or 0)) if volume_raw is not None else None
+            if price <= 0 or volume == 0:
+                print(f"⏳ [상장 첫날 매수] {ticker}: 아직 거래 시작 전 (현재가 ${price:.2f}, 거래량 {volume})")
+                continue
+            limit_price = format_us_price(min(price * value_hold.IPO_LIMIT_PREMIUM, order["max_price"]))
+            cost = limit_price * order["qty"]
+            if price > order["max_price"]:
+                print(f"⏸️ [상장 첫날 매수] {ticker} 현재가 ${price:.2f} > 최대 ${order['max_price']:.0f}, 사지 않고 기다림")
+                continue
+            if cost > cash:
+                print(f"⏸️ [상장 첫날 매수] {ticker} ${cost:.2f} > 일반 몫 현금 ${cash:.2f}, 사지 않음")
+                continue
+            print(f"🆕 [상장 첫날 매수] {ticker} {order['qty']}주 @ ${limit_price:.2f} (현재가 ${price:.2f}, 최대 ${order['max_price']:.0f})")
+            if dry_run or not reserve_ticker_buy(ticker):
+                continue
+            res = client.order_us_stock(ticker=ticker, order_type="BUY", qty=order["qty"], price=limit_price, exchange=exchange) or {}
+            return_code = res.get("return_code", -1)
+            print(f"  ➔ 키움 실계좌 매수 접수 응답 ({exchange}): [{return_code}] {res.get('return_msg', '응답 없음')} | 분기: ipo")
+            if str(return_code) != "0":
+                finish_ticker_buy(ticker, accepted=False)
+                IPO_REJECTS[key] = IPO_REJECTS.get(key, 0) + 1
+                continue
+            finish_ticker_buy(ticker, accepted=True)
+            TODAY_BOUGHT.append(ticker)
+            value_hold.record_buy(ticker, order["qty"], limit_price)
+            send_discord_message(
+                f"🆕 **[상장 첫날 매수 접수]** {ticker} {order['qty']}주 @ ${limit_price:.2f} (현재가 ${price:.2f})\n"
+                f"- 사용자 결정으로 오늘 하루만, 최대 ${order['max_price']:.0f}\n"
+                f"- 익절·손절 없이 들고 가요 (우량·가치 보유와 같이 -10%·-20%·-30% 알림)"
+            )
+            bought.append((ticker, cost))
+        except Exception as e:
+            print(f"⚠️ [상장 첫날 매수] {ticker} 처리 오류: {type(e).__name__}: {e}")
+    return bought
 
 
 VALUE_QUOTES_PER_SCAN = 6  # 한 스캔에서 키움 현재가를 볼 우량·가치 후보 수 (점수 높은 순)
