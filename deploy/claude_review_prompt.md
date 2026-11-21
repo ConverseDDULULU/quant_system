@@ -13,7 +13,7 @@
 - 현재 폴더가 앱 경로예요. 파이썬은 `PYTHONPATH=src:. .venv/bin/python ...`으로 실행해요.
 - 매매 엔진은 systemd 서비스 `quant-scheduler`, 조회 서버는 `quant-api`예요.
 - 로그를 볼 때 `key=`, `token`이 들어간 줄은 `grep -v`로 빼세요. 비밀값은 어디에도 출력하지 마세요.
-- 디스코드 전송: 보낼 내용을 `/tmp/claude_review_msg.txt`에 쓰고 `PYTHONPATH=src:. .venv/bin/python deploy/discord_send.py /tmp/claude_review_msg.txt`를 실행해요(2000자가 넘으면 알아서 나눠 보내요).
+- 디스코드 전송: 보낼 내용을 `logs/claude_review/discord_msg.txt`에 쓰고 `PYTHONPATH=src:. .venv/bin/python deploy/discord_send.py logs/claude_review/discord_msg.txt`를 실행해요(2000자가 넘으면 알아서 나눠 보내요).
 
 ## 1단계: 자료 수집
 1. 오늘(뉴욕 기준) 거래일의 엔진 로그: `journalctl -u quant-scheduler --since "-20 hours" -o cat`에서 매수·매도·손절·익절·홀딩·장세필터·서킷브레이커 줄과, 후보 종목별 지표 줄(📊 [티커] 현재가 | 거래량 | 이격도 | RSI | Stoch | OBV | 판정)을 모으세요.
