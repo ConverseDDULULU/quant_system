@@ -48,17 +48,64 @@ def mode() -> str:
     return m if m in ("on", "log", "off") else "on"
 
 
-def fetch_headlines(now_ts: float | None = None, search=None) -> list[dict]:
-    """최근 LOOKBACK_HOURS 안의 헤드라인 (중복 제거, 최신순)"""
+def _yahoo_search(q: str) -> list[dict]:
+    return yf.Search(q, news_count=PER_QUERY).news
+
+
+GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
+
+
+def _google_search(q: str) -> list[dict]:
+    """Google 뉴스 RSS (키 없음). Yahoo와 같은 모양 {title, publisher, providerPublishTime}으로 돌려준다.
+    11/19~20 서버에서 Yahoo 검색이 계속 0건(429 응답을 yfinance가 빈 목록으로 삼킴)이라 대신 쓰는 출처"""
+    import email.utils
+    import xml.etree.ElementTree as ET
+
+    import requests
+
+    r = requests.get(
+        GOOGLE_NEWS_RSS,
+        params={"q": f"{q} when:1d", "hl": "en-US", "gl": "US", "ceid": "US:en"},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=10,
+    )
+    r.raise_for_status()
+    out = []
+    for item in ET.fromstring(r.content).findall("./channel/item")[: PER_QUERY * 2]:
+        title = (item.findtext("title") or "").strip()
+        source = (item.findtext("source") or "").strip()
+        if source and title.endswith(f" - {source}"):
+            title = title[: -len(source) - 3].strip()
+        try:
+            published = email.utils.parsedate_to_datetime(item.findtext("pubDate") or "").timestamp()
+        except (TypeError, ValueError):
+            continue
+        out.append({"title": title, "publisher": source, "providerPublishTime": published})
+    return out
+
+
+def fetch_headlines(now_ts: float | None = None, search=None, fallback=None) -> list[dict]:
+    """최근 LOOKBACK_HOURS 안의 헤드라인 (중복 제거, 최신순).
+    검색어마다 Yahoo 먼저, 0건이거나 실패하면 Google 뉴스 RSS로"""
     now_ts = now_ts or time.time()
-    search = search or (lambda q: yf.Search(q, news_count=PER_QUERY).news)
+    search = search or _yahoo_search
+    fallback = fallback or _google_search
     seen, out = set(), []
+    used = {"yahoo": 0, "google": 0}
     for q in QUERIES:
+        items, source = [], "yahoo"
         try:
             items = search(q) or []
         except Exception as e:
-            print(f"⚠️ [SOXL 뉴스] '{q}' 검색 실패: {type(e).__name__}")
-            continue
+            print(f"⚠️ [SOXL 뉴스] '{q}' Yahoo 검색 실패: {type(e).__name__}")
+        if not items:
+            source = "google"
+            try:
+                items = fallback(q) or []
+            except Exception as e:
+                print(f"⚠️ [SOXL 뉴스] '{q}' Google 뉴스 검색 실패: {type(e).__name__}")
+                continue
+        used[source] += 1
         for n in items:
             title = (n.get("title") or "").strip()
             published = n.get("providerPublishTime") or 0
@@ -68,6 +115,7 @@ def fetch_headlines(now_ts: float | None = None, search=None) -> list[dict]:
             seen.add(key)
             out.append({"title": title, "publisher": n.get("publisher", ""), "published": published})
     out.sort(key=lambda h: h["published"], reverse=True)
+    print(f"📰 [SOXL 뉴스] 검색어 출처 Yahoo {used['yahoo']} · Google {used['google']}, 최근 24시간 헤드라인 {len(out)}건")
     return out[:MAX_HEADLINES]
 
 
