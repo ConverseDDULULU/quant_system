@@ -106,16 +106,42 @@ def _log_completed_trade(ticker, buy_price, sell_price, qty, exit_reason, net_pr
         print(f"⚠️ 매매 기록 저장 실패: {e}")
 
 
-def send_discord_message(content: str):
-    """디스코드 실시간 체결 및 알림 전송"""
+def send_discord_message(content: str) -> bool:
+    """디스코드 실시간 체결 및 알림 전송. 결과를 로그에 남기고, 실패하면 한 번 더 보낸다 (2026-12-02)
+
+    - 성공: "📨 [디스코드 전송 완료]" + 첫 줄 앞부분
+    - 실패: HTTP 코드나 오류 종류만 남김 (오류 문구에 웹훅 주소가 섞일 수 있어 그대로 찍지 않음)
+    - 다시 보내기: 전송 한도 초과(429)·디스코드 서버 오류(5xx)·연결 오류일 때만 1번
+    """
+    lines = content.strip().splitlines()
+    title = lines[0].replace("*", "")[:60] if lines else ""
     if not DISCORD_WEBHOOK_URL:
-        return
-    try:
-        payload = {"content": content}
-        headers = {"Content-Type": "application/json"}
-        requests.post(DISCORD_WEBHOOK_URL, json=payload, headers=headers, timeout=5)
-    except Exception as e:
-        print(f"⚠️ 디스코드 알림 전송 실패: {e}")
+        print(f"⚠️ [디스코드 전송 안 함] 웹훅 주소 없음 | {title}")
+        return False
+    headers = {"Content-Type": "application/json"}
+    for attempt in (1, 2):
+        wait = 2.0
+        try:
+            res = requests.post(DISCORD_WEBHOOK_URL, json={"content": content}, headers=headers, timeout=5)
+        except Exception as e:
+            res = None
+            print(f"⚠️ [디스코드 전송 실패 {attempt}/2] {type(e).__name__} | {title}")
+        if res is not None:
+            if 200 <= res.status_code < 300:
+                again = " (두 번째에 성공)" if attempt == 2 else ""
+                print(f"📨 [디스코드 전송 완료{again}] {title}")
+                return True
+            print(f"⚠️ [디스코드 전송 실패 {attempt}/2] HTTP {res.status_code} | {title}")
+            if res.status_code == 429:
+                try:
+                    wait = float(res.json().get("retry_after", wait))
+                except (ValueError, TypeError, AttributeError):
+                    pass
+            elif res.status_code < 500:
+                return False  # 내용·주소 문제라 다시 보내도 똑같음
+        if attempt == 1:
+            time.sleep(min(max(wait, 0.5), 5.0))
+    return False
 
 
 def format_us_price(price: float) -> float:
