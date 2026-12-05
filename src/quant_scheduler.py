@@ -14,6 +14,7 @@ import pending_orders
 import sector_guard
 import soxl_live
 import value_hold
+import value_trend_guard as trend_guard
 import daily_review
 import strategy_params
 import trading_safety
@@ -457,6 +458,8 @@ def run_trading_cycle(client: KiwoomClient, dry_run: bool = False):
     # 1단계: 보유 종목 동적 익절/손절 감시
     held_tickers = []
     soxl_committed = 0.0  # SOXL·SOXS에 들어가 있는 돈 (예약 계산용: 보유 매입 금액 + 대기 매수)
+    value_positions = {}  # 추세 스위치용: 우량·가치 종목 → (수량, 현재가, 매입가, 수익률)
+    park_position = None  # 추세 스위치 국채 ETF (수량, 현재가, 매입가, 수익률)
 
     if holdings:
         print(f"📋 [보유 계좌 잔고 감시 ({len(holdings)}개 종목 추적 중)]")
@@ -477,8 +480,18 @@ def run_trading_cycle(client: KiwoomClient, dry_run: bool = False):
                 f"   📊 [{ticker:4s}] 보유: {qty}주 | 매입단가: ${buy_price:.2f} | 현재가: ${now_price:.2f} | 수익률: {profit_rate:+.2f}%"
             )
 
+            if trend_guard.is_park(ticker):
+                park_position = (qty, now_price, buy_price, profit_rate)
+            elif value_hold.manages(ticker):
+                value_positions[ticker] = (qty, now_price, buy_price, profit_rate)
+
             if ticker in pending_sells:
                 print(f"   ⏳ [매도 대기 중] {ticker}: 체결을 기다리며 매도 주문을 다시 내지 않음")
+                continue
+
+            if trend_guard.is_park(ticker):
+                # 추세 스위치의 국채 ETF: 손절·익절·장마감 정리·알림 없음 (스위치가 사고판다)
+                print(f"   🏛️ [국채 보관] {ticker}: 추세 스위치가 관리 | 분기: {value_hold.BRANCH}")
                 continue
 
             if value_hold.manages(ticker):
@@ -587,6 +600,11 @@ def run_trading_cycle(client: KiwoomClient, dry_run: bool = False):
     if value_hold.is_enabled():
         value_hold.refresh_screen_async()  # 하루 한 번 우량·가치 고르기 (뒤에서 돌아 보유 점검을 막지 않음)
 
+    # 추세 스위치(VALUE_TREND_GUARD=on): 판정과 파는 쪽은 서킷브레이커와 무관하게 (사는 쪽은 아래에서 서킷브레이커를 지킴)
+    trend = None
+    if trend_guard.is_enabled() and pending_ok:
+        trend = _trend_guard_sells(client, value_positions, park_position, pending, pending_sells, dry_run)
+
     breaker = get_circuit_breaker_status(usd_available)
     if breaker["newly_blocked"]:
         send_discord_message(
@@ -635,7 +653,8 @@ def run_trading_cycle(client: KiwoomClient, dry_run: bool = False):
     soxl_reserve = soxl_live.reserve_usd()
     regular_equity = max(0.0, (INITIAL_BALANCE or usd_available) - soxl_reserve)
     regular_cash = max(0.0, usd_available - soxl_live.cash_hold(soxl_committed))
-    regular_held = [t for t in held_tickers if not soxl_live.manages(t)]  # SOXL·SOXS는 전용 칸이라 세지 않음
+    # SOXL·SOXS는 전용 칸, 추세 스위치 국채 ETF는 현금 보관이라 세지 않음
+    regular_held = [t for t in held_tickers if not soxl_live.manages(t) and not trend_guard.is_park(t)]
     if soxl_reserve:
         print(
             f"💵 [SOXL 예약 ${soxl_reserve:.0f}] 일반 매매 기준 금액 ${regular_equity:.2f}, 쓸 수 있는 현금 ${regular_cash:.2f} "
@@ -644,6 +663,9 @@ def run_trading_cycle(client: KiwoomClient, dry_run: bool = False):
 
     if value_hold.is_enabled():
         # 급등주 단타·하락장 인버스·QQQ 장세 필터 대신 우량·가치 보유 매수만 (사용자 결정 2026-11-19)
+        if trend_guard.is_enabled():
+            _trend_guard_buys(client, trend, held_tickers, regular_held, regular_equity, regular_cash, MAX_HOLDINGS, pending, dry_run)
+            return
         _try_value_entry(client, held_tickers, regular_held, regular_equity, regular_cash, MAX_HOLDINGS, dry_run)
         return
 
@@ -895,8 +917,111 @@ def _try_soxl_entry(client, held_tickers, usd_available, dry_run) -> tuple[str, 
 VALUE_QUOTES_PER_SCAN = 6  # 한 스캔에서 키움 현재가를 볼 우량·가치 후보 수 (점수 높은 순)
 
 
-def _try_value_entry(client, held_tickers, regular_held, equity, cash, max_holdings, dry_run) -> str | None:
-    """우량·가치 보유 매수: 하루 1종목, 점수 높은 순으로 20일 평균 이하로 눌린 종목. 산 종목을 돌려준다"""
+GUARD_SELL_LOGGED: set = set()  # (뉴욕 날짜, 종목): 다시 낸 매도는 기록·알림을 또 남기지 않음
+
+
+def _trend_guard_sells(client, value_positions, park_position, pending, pending_sells, dry_run) -> dict | None:
+    """추세 스위치 판정(하루 한 번) + 파는 쪽: 꺼짐이면 우량·가치 모두, 켜짐인데 칸이 비면 국채 ETF.
+    안 팔리면 대기 매도가 stale_sell_reprice_sec 뒤 취소되고 다음 스캔에 남은 수량으로 다시 낸다 (부분 체결·거부도 같음).
+    손절이 아니라 손절 횟수·서킷브레이커 손실 기록에는 넣지 않는다"""
+    now = now_ny()
+    try:
+        t = trend_guard.evaluate(now)
+    except Exception as e:
+        print(f"⚠️ [추세 스위치] 판정 오류: {type(e).__name__}: {e} (이번 스캔은 건너뜀)")
+        return None
+    if t.get("changed") and not t.get("announced"):
+        if send_discord_message(trend_guard.change_message(t)):
+            trend_guard.mark_announced()
+    if not trend_guard.in_order_window(now):
+        return t
+    park_qty = park_position[0] if park_position else 0
+    p = trend_guard.plan(t["risk_on"], list(value_positions), park_qty, PARAMS["max_holdings"], pending_orders.buy_tickers(pending))
+    targets = [(tk, value_positions[tk]) for tk in p["sell"]]
+    if p["sell_park"]:
+        targets.append((trend_guard.PARK_TICKER, park_position))
+    today = now.date().isoformat()
+    for ticker, (qty, now_price, buy_price, profit_rate) in targets:
+        if ticker in pending_sells or qty <= 0 or now_price <= 0:
+            continue
+        price = format_us_price(now_price * trend_guard.SELL_DISCOUNT)
+        is_park = ticker == trend_guard.PARK_TICKER
+        why = "칸이 비어 국채를 팔고 우량·가치 살 돈 마련" if is_park else "시장 추세 꺼짐, 우량·가치 모두 정리"
+        print(f"🏛️ [추세 스위치 매도] {ticker} {qty}주 @ ${price:.2f} ({profit_rate:+.2f}%) | {why} | 분기: {value_hold.BRANCH}")
+        if dry_run:
+            continue
+        res = _submit_sell(client, ticker, qty, price, get_exchange_code(client, ticker), "추세 스위치 매도 접수")
+        if str(res.get("return_code", -1)) != "0":
+            continue
+        record_ticker_sell(ticker)
+        if (today, ticker) in GUARD_SELL_LOGGED:
+            continue  # 다시 낸 주문(안 팔린 나머지)
+        GUARD_SELL_LOGGED.add((today, ticker))
+        _log_completed_trade(ticker, buy_price, now_price, qty, "국채 정리(value)" if is_park else "추세 정리(value)",
+                             net_profit_pct=profit_rate)
+        if is_park:
+            send_discord_message(f"🏛️ **[국채 ETF 매도 접수]** {ticker} {qty}주 @ ${price:.2f}\n- 빈 칸에 우량·가치 종목을 다시 사려고 국채를 팔아요")
+        else:
+            send_discord_message(
+                f"📉 **[추세 정리 매도 접수]** {ticker} {qty}주 @ ${price:.2f} (매입가 대비 {profit_rate:+.2f}%)\n"
+                f"- 미국 시장이 200일 평균보다 2% 넘게 내려가 우량·가치 종목을 모두 팔아요. 다 팔리면 단기 국채로 옮겨요"
+            )
+    return {**t, "plan": p}
+
+
+def _trend_guard_buys(client, trend, held_tickers, regular_held, equity, cash, max_holdings, pending, dry_run) -> None:
+    """추세 스위치가 켜져 있을 때 사는 쪽 (서킷브레이커 통과 뒤): 켜짐이면 우량·가치(한 종목 = 계좌 1/4),
+    칸이 다 찼거나 꺼짐이면 남는 현금을 국채 ETF로"""
+    if not trend or "plan" not in trend:
+        return  # 판정 전이거나 주문 시간 밖
+    p = trend["plan"]
+    if p["buy_value"]:
+        _try_value_entry(client, held_tickers, regular_held, equity, cash, max_holdings, dry_run,
+                         slot_fraction=trend_guard.SLOT_FRACTION)
+    elif p["park"]:
+        _try_park_buy(client, held_tickers, cash, dry_run)
+
+
+def _try_park_buy(client, held_tickers, cash, dry_run) -> None:
+    ticker = trend_guard.PARK_TICKER
+    if ticker in TODAY_BOUGHT or has_ticker_activity_today(ticker):
+        return  # 하루 한 번 (오늘 판 국채를 다시 사지 않음)
+    exchange = get_exchange_code(client, ticker)
+    if exchange not in BUY_EXCHANGES:
+        print(f"⏳ [국채 보관] {ticker} 키움 거래소 확인 전 ({exchange})")
+        return
+    try:
+        data = client.get_us_stock_quote(ticker, exchange) or {}
+        price = abs(float(str(data.get("cur_prc", "0")).replace(",", "").replace("+", "") or 0))
+    except (TypeError, ValueError, AttributeError):
+        price = 0.0
+    if price <= 0:
+        return
+    limit_price = format_us_price(price * trend_guard.PARK_BUY_PREMIUM)
+    qty = int(cash / limit_price)
+    if qty <= 0 or qty * limit_price < PARAMS["min_order_usd"]:
+        print(f"🏛️ [국채 보관] 남는 현금 ${cash:.2f}로 {ticker}(${limit_price:.2f}) 살 수 없음, 현금으로 둠")
+        return
+    print(f"🏛️ [국채 보관 매수 후보] {ticker} {qty}주 @ ${limit_price:.2f} (남는 현금 ${cash:.2f}) | 분기: {value_hold.BRANCH}")
+    if dry_run or not reserve_ticker_buy(ticker):
+        return
+    res = client.order_us_stock(ticker=ticker, order_type="BUY", qty=qty, price=limit_price, exchange=exchange) or {}
+    return_code = res.get("return_code", -1)
+    print(f"  ➔ 키움 실계좌 매수 접수 응답 ({exchange}): [{return_code}] {res.get('return_msg', '응답 없음')} | 분기: {value_hold.BRANCH}")
+    if str(return_code) != "0":
+        finish_ticker_buy(ticker, accepted=False)
+        return
+    finish_ticker_buy(ticker, accepted=True)
+    TODAY_BOUGHT.append(ticker)
+    send_discord_message(
+        f"🏛️ **[국채 보관 매수 접수]** {ticker} {qty}주 @ ${limit_price:.2f}\n"
+        f"- 쓰지 않는 현금을 단기 미국 국채 ETF에 둬요 (가격이 거의 안 움직여요). 필요할 때 팔아 우량·가치 종목을 사요"
+    )
+
+
+def _try_value_entry(client, held_tickers, regular_held, equity, cash, max_holdings, dry_run, slot_fraction=None) -> str | None:
+    """우량·가치 보유 매수: 하루 1종목, 점수 높은 순으로 20일 평균 이하로 눌린 종목. 산 종목을 돌려준다.
+    slot_fraction: 추세 스위치가 켜져 있으면 한 종목 예산 = 계좌 × 이 비율 (없으면 예전 그대로)"""
     now = now_ny()
     if not value_hold.in_entry_window(now):
         return None
@@ -911,6 +1036,8 @@ def _try_value_entry(client, held_tickers, regular_held, equity, cash, max_holdi
         print("⏳ [우량·가치] 오늘 고르기 결과를 기다리는 중")
         return None
     budget = position_budget_usd(equity, cash)
+    if slot_fraction:
+        budget = min(budget, equity * slot_fraction)
     quoted = 0
     for cand in screen.get("candidates", []):
         ticker = cand["ticker"]
@@ -938,6 +1065,8 @@ def _try_value_entry(client, held_tickers, regular_held, equity, cash, max_holdi
             continue  # 20일 평균보다 비싸면 눌릴 때까지 기다림
         limit_price = format_us_price(price * value_hold.BUY_LIMIT_PREMIUM)
         qty = max_position_qty(limit_price, equity, cash, PARAMS["max_buy_qty"])
+        if slot_fraction:
+            qty = min(qty, int(budget / limit_price))
         if qty <= 0 or qty * limit_price < PARAMS["min_order_usd"]:
             continue
         reason = (
