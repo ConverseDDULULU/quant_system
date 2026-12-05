@@ -110,7 +110,9 @@ gcloud compute ssh <VM이름> --zone asia-northeast3-a -- -L 8000:localhost:8000
 | 누적 성적 | `cd quant_system && PYTHONPATH=src:. .venv/bin/python src/soxl_paper.py --report` |
 | 끄기 | `sudo systemctl disable --now quant-soxl-paper` |
 
-### SOXL·SOXS 단타 실거래 (실주문, 2026-11-11 켬)
+### SOXL·SOXS 단타 실거래 (실주문, 2026-11-11 켬 → 2026-12-05 꺼 둠)
+
+> 2026-12-05 사용자 결정("단타는 잠깐 멈추고 최대한 손실없는 투자")으로 `SOXL_LIVE=off`예요. 꺼져 있으면 예약 금액도 $0이에요. 모의 기록(`quant-soxl-paper`)은 그대로 돌아요. 다시 켜는 건 사용자가 정해요.
 
 `src/soxl_live.py`. 매매 엔진(`quant-scheduler`) 안에서 돌고, 서버 `config/.env`의 `SOXL_LIVE=on`일 때만 동작해요. 조건(사용자 결정)은 1주, 손절 수익률 -2.5%, 익절 +5%, 마감 10분 전 정리, 종목별 하루 1번이에요. 서킷브레이커는 그대로 적용돼요. 2026-11-16부터는 일반 보유 칸과 별도인 전용 칸을 쓰고, `.env`의 `SOXL_RESERVE_USD`(없으면 $100)를 SOXL·SOXS 몫으로 떼어 둬요. 일반 매매는 나머지 금액으로만 해요.
 
@@ -144,6 +146,21 @@ gcloud compute ssh <VM이름> --zone asia-northeast3-a -- -L 8000:localhost:8000
 | 오늘 로그 | `journalctl -u quant-scheduler --since today -o cat \| grep -E '우량·가치\|분기: value'` |
 
 > ⚠️ **들고 있는 동안 끄지 마세요.** 끄면 가치 보유 종목에 일반 기준(손절 -1.8%, 익절, 장마감 정리)이 바로 붙어 그날 팔릴 수 있어요. 끄기 전에 사용자와 팔지·계속 들지를 먼저 정해요.
+
+**시장 추세 스위치 (D안)** (`src/value_trend_guard.py`, 2026-12-05 추가): 서버 `config/.env`의 `VALUE_TREND_GUARD=on`이고 `VALUE_HOLD=on`일 때만 동작해요(줄이 없으면 꺼짐). 사용자 결정은 "손절선 대신 시장 전체가 꺾이면 우량·가치를 정리하고 국채에 두기"예요. `max_holdings`는 이때 3으로 써요(`strategy_params`로 바꿈).
+- 판정: 뉴욕 날짜마다 한 번, SPY 전날 종가를 200일 평균과 비교해요. 평균의 98% 아래면 꺼짐, 평균 위로 돌아오면 켜짐이에요(그 사이에서는 전날 상태 유지). 결과는 `data/value_hold/trend.json`에 남고, 바뀌면 디스코드로 알려요. 판정을 못 받으면 마지막 판정을 그대로 써요.
+- 꺼짐: 주문 시간(개장 15분 뒤~마감 15분 전)에 우량·가치 종목을 모두 현재가 -0.5% 지정가로 팔고, 다 팔리면 남는 현금으로 단기 미국 국채 ETF `SGOV`를 사요.
+- 켜짐: 우량·가치를 다시 사요(한 종목은 계좌의 1/4까지). 칸이 비어 있으면 SGOV를 팔아 살 돈을 만들고, 칸이 다 차면 남는 현금을 SGOV에 둬요.
+- SGOV는 보유 칸에 세지 않고 손절·장마감 정리·알림이 붙지 않아요. 스위치 매도는 손절이 아니라서 손절 횟수·서킷브레이커에 넣지 않아요. 청산 이유는 `추세 정리(value)`·`국채 정리(value)`이고 자동 조정 근거에서 빠져요.
+
+| 하고 싶은 것 | 명령 (서버) |
+|---|---|
+| 켜졌는지 확인 | `cd quant_system && grep -c '^VALUE_TREND_GUARD=on' config/.env` (1이면 켜짐) |
+| 오늘 판정 | `cd quant_system && cat data/value_hold/trend.json` |
+| 오늘 로그 | `journalctl -u quant-scheduler --since today -o cat \| grep -E '추세 스위치\|국채 보관'` |
+| 끄기 | `cd quant_system && sed -i 's/^VALUE_TREND_GUARD=.*/VALUE_TREND_GUARD=off/' config/.env && sudo systemctl restart quant-scheduler` (장외 시간에) |
+
+> 스위치를 끄면 SGOV는 일반 가치 보유 종목처럼 다뤄져(자동으로 팔지 않음) 보유 칸 하나를 차지해요. 끄고 나서 SGOV를 어떻게 할지는 사용자와 정해요.
 
 ## 8. 노트북(두 번째 PC)에서 작업하기
 
